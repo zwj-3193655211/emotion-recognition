@@ -1,0 +1,10 @@
+{
+  "default_detector": "haar",
+  "default_classifier": "deepface",
+  "hse_model": null,
+  "hse_device": null,
+  "yolo_weights": null,
+  "yolo_imgsz": 640,
+  "yolo_conf": 0.4,
+  "yolo_iou": 0.5
+}

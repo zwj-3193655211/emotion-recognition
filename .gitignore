@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Model files (large)
+*.pt
+*.pth
+*.h5
+*.keras
+models/
+
+# Data and outputs
+data/
+my_dataset_raw/
+test_dataset/
+outputs/
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local config
+.claude/
