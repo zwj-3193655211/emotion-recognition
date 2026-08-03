@@ -13,18 +13,23 @@ venv/
 env/
 .venv/
 
+# Training logs
+train_stdout.txt
+train_stderr.txt
+
 # IDE
 .idea/
 .vscode/
 *.swp
 *.swo
 
-# Model files (large)
+# Model files
 *.pt
 *.pth
 *.h5
 *.keras
-models/
+models/*
+!models/emotion_cnn.keras
 
 # Data and outputs
 data/
@@ -32,6 +37,9 @@ my_dataset_raw/
 test_dataset/
 outputs/
 logs/
+
+# Large data files
+fer2013.csv
 
 # OS
 .DS_Store

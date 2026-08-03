@@ -1,6 +1,6 @@
 {
   "default_detector": "haar",
-  "default_classifier": "deepface",
+  "default_classifier": "cnn",
   "hse_model": null,
   "hse_device": null,
   "yolo_weights": null,

@@ -51,6 +51,11 @@ class EmotionRecognizer:
         print("Emotion Recognition System")
         print("=" * 50)
 
+        # Load config
+        self.config = self._load_config()
+        self.classifier_type = self.config.get("default_classifier", "cnn")
+        print(f"Classifier: {self.classifier_type}")
+
         face_cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         self.face_detector = cv2.CascadeClassifier(face_cascade_path)
         if self.face_detector.empty():
@@ -101,13 +106,29 @@ class EmotionRecognizer:
 
         self.model_path = Path("models") / "emotion_cnn.keras"
         self.emotion_model = None
-        if self.model_path.exists():
+        if self.classifier_type == "cnn" and self.model_path.exists():
             try:
                 import keras
                 self.emotion_model = keras.models.load_model(str(self.model_path))
                 self._set_toast("Loaded trained model")
             except Exception:
                 self.emotion_model = None
+
+    @staticmethod
+    def _load_config():
+        cfg = {
+            'default_detector': 'haar',
+            'default_classifier': 'cnn',
+        }
+        p = Path('config.json')
+        if p.exists():
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    u = json.load(f)
+                cfg.update({k: u.get(k, cfg[k]) for k in cfg.keys()})
+            except Exception:
+                pass
+        return cfg
 
     def analyze_emotion(self, face_img):
         try:
