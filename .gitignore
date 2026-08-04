@@ -16,6 +16,7 @@ env/
 # Training logs
 train_stdout.txt
 train_stderr.txt
+*.log
 
 # IDE
 .idea/
@@ -47,3 +48,4 @@ Thumbs.db
 
 # Local config
 .claude/
+.workbuddy/

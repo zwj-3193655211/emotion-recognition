@@ -12,6 +12,7 @@ import json
 from datetime import datetime
 import time
 import sys
+import ctypes
 import numpy as np
 
 try:
@@ -20,6 +21,58 @@ except Exception as e:
     DeepFace = None
 
 CLASSES = ["angry", "disgust", "fear", "happy", "sad", "surprise", "neutral"]
+WIN_NAME = "Emotion Recognition"
+
+
+def get_screen_size():
+    """获取主屏幕分辨率（Windows 优先 ctypes，跨平台 fallback tkinter）"""
+    try:
+        if os.name == "nt":
+            user32 = ctypes.windll.user32
+            return int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+    except Exception:
+        pass
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        w, h = r.winfo_screenwidth(), r.winfo_screenheight()
+        r.destroy()
+        return int(w), int(h)
+    except Exception:
+        return 1280, 720
+
+
+def fit_frame(frame, screen_w, screen_h, mode="letterbox"):
+    """把 frame 缩放到 screen_w x screen_h；letterbox 保持比例，stretch 拉满。"""
+    h, w = frame.shape[:2]
+    if mode == "stretch":
+        if (w, h) == (screen_w, screen_h):
+            return frame
+        return cv2.resize(frame, (screen_w, screen_h), interpolation=cv2.INTER_AREA)
+    # letterbox
+    if w <= 0 or h <= 0:
+        return np.zeros((screen_h, screen_w, 3), dtype=np.uint8)
+    scale = min(screen_w / w, screen_h / h)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    if (new_w, new_h) != (w, h):
+        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    else:
+        resized = frame
+    canvas = np.zeros((screen_h, screen_w, 3), dtype=np.uint8)
+    y_off = (screen_h - new_h) // 2
+    x_off = (screen_w - new_w) // 2
+    canvas[y_off:y_off + new_h, x_off:x_off + new_w] = resized
+    return canvas
+
+
+def put_text_scaled(img, text, org, scale, color, thickness=None, line_type=cv2.LINE_AA):
+    if thickness is None:
+        thickness = max(1, int(round(scale * 2)))
+    return cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, float(scale),
+                       color, int(thickness), line_type)
+
 
 # 表情配置
 EMOTIONS = CLASSES
@@ -46,7 +99,7 @@ EMOTION_LABELS = {
 
 
 class EmotionRecognizer:
-    def __init__(self, camera_id=0):
+    def __init__(self, camera_id=0, fullscreen: bool = True):
         print("=" * 50)
         print("Emotion Recognition System")
         print("=" * 50)
@@ -73,8 +126,18 @@ class EmotionRecognizer:
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
+        # 屏幕信息 + 全屏
+        self.screen_w, self.screen_h = get_screen_size()
+        self.fullscreen = bool(fullscreen)
+        self.fit_mode = "letterbox"  # "letterbox" 或 "stretch"
+
+        # UI 文字缩放：按屏幕高度算一个系数
+        self.ui_scale = max(0.8, self.screen_h / 720.0)
+
         print(f"Camera: {self.width}x{self.height}")
+        print(f"Screen: {self.screen_w}x{self.screen_h}  fullscreen={self.fullscreen}")
         print("\nControls: q=quit, s=screenshot, 0-6=capture labeled face")
+        print("          f = toggle fullscreen, L = letterbox/stretch")
         print("=" * 50)
 
         # 状态
@@ -93,15 +156,12 @@ class EmotionRecognizer:
 
         self.keymap_lines = [
             "TAB: toggle menu",
-            "q: quit",
-            "s: screenshot (outputs/screenshots)",
-            "0 angry",
-            "1 disgust",
-            "2 fear",
-            "3 happy",
-            "4 sad",
-            "5 surprise",
-            "6 neutral",
+            "q : quit",
+            "s : screenshot (outputs/screenshots)",
+            "f : toggle fullscreen",
+            "L : toggle letterbox <-> stretch",
+            "0 angry / 1 disgust / 2 fear",
+            "3 happy / 4 sad / 5 surprise / 6 neutral",
         ]
 
         self.model_path = Path("models") / "emotion_cnn.keras"
@@ -178,25 +238,40 @@ class EmotionRecognizer:
         return gray
 
     def _draw_menu(self, frame):
-        pad = 10
-        line_h = 24
-        x0 = 10
-        y0 = 90
-        w = 440
+        pad = int(10 * self.ui_scale)
+        line_h = int(24 * self.ui_scale)
+        x0 = int(10 * self.ui_scale)
+        y0 = int(90 * self.ui_scale)
+        w = int(540 * self.ui_scale)
         h = pad * 2 + line_h * (len(self.keymap_lines) + 2)
 
         cv2.rectangle(frame, (x0, y0), (x0 + w, y0 + h), (0, 0, 0), -1)
+        cv2.rectangle(frame, (x0, y0), (x0 + w, y0 + h), (255, 255, 255), 1)
 
-        title_y = y0 + pad + 18
-        cv2.putText(frame, "Help / Keymap", (x0 + pad, title_y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        title_y = y0 + pad + int(18 * self.ui_scale)
+        put_text_scaled(frame, "Help / Keymap", (x0 + pad, title_y),
+                        0.7 * self.ui_scale, (255, 255, 255))
         y = title_y + line_h
         for line in self.keymap_lines:
-            cv2.putText(frame, line, (x0 + pad, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+            put_text_scaled(frame, line, (x0 + pad, y),
+                            0.55 * self.ui_scale, (255, 255, 255))
             y += line_h
 
 
+    def _apply_fullscreen(self):
+        try:
+            cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+            cv2.setWindowProperty(
+                WIN_NAME, cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN if self.fullscreen else cv2.WINDOW_NORMAL,
+            )
+        except Exception:
+            pass
+
     def run(self):
+        # 创建可缩放窗口，并按需进入全屏
+        self._apply_fullscreen()
+
         fps = 0
         start_time = time.time()
 
@@ -258,31 +333,40 @@ class EmotionRecognizer:
                 fps = 30 / (end_time - start_time)
                 start_time = end_time
 
-            cv2.putText(frame, f"Faces: {len(faces)}", (10, 30),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-            cv2.putText(frame, f"FPS: {fps:.1f}", (10, 60),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+            # 顶部信息（按缩放系数放大，保证全屏时清晰可读）
+            s = self.ui_scale
+            put_text_scaled(frame, f"Faces: {len(faces)}", (int(10 * s), int(30 * s)), 0.7 * s, (255, 255, 255))
+            put_text_scaled(frame, f"FPS: {fps:.1f}", (int(10 * s), int(60 * s)), 0.6 * s, (0, 255, 0))
 
             now = time.time()
             if self.toast_text and now < self.toast_until:
-                cv2.putText(frame, self.toast_text, (10, self.height - 20),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                put_text_scaled(frame, self.toast_text, (int(10 * s), int(self.height - 20 * s)),
+                                0.7 * s, (0, 255, 255))
 
             if self.show_menu:
                 self._draw_menu(frame)
 
-            cv2.imshow('Emotion Recognition', frame)
+            # 适配屏幕：letterbox 或 stretch
+            disp = fit_frame(frame, self.screen_w, self.screen_h, self.fit_mode)
+            cv2.imshow(WIN_NAME, disp)
 
             key = cv2.waitKey(1) & 0xFF
             if key == 9:
                 self.show_menu = not self.show_menu
                 self._set_toast("Menu: ON" if self.show_menu else "Menu: OFF")
+            elif key == ord('f'):
+                self.fullscreen = not self.fullscreen
+                self._apply_fullscreen()
+                self._set_toast("Fullscreen: ON" if self.fullscreen else "Fullscreen: OFF")
+            elif key == ord('l'):
+                self.fit_mode = "stretch" if self.fit_mode == "letterbox" else "letterbox"
+                self._set_toast(f"Fit: {self.fit_mode}")
             elif key == ord('q'):
                 break
             elif key == ord('s'):
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                 path = self.screenshot_dir / f"emotion_{ts}.jpg"
-                cv2.imwrite(str(path), frame)
+                cv2.imwrite(str(path), disp)
                 print(f"Screenshot saved: {path}")
                 self._set_toast(f"Saved screenshot: {path.name}")
             elif key in [ord(str(i)) for i in range(7)]:
@@ -314,13 +398,17 @@ class EmotionRecognizer:
 
 
 def main():
-    camera_id = 0
-    args = sys.argv[1:]
-    if len(args) >= 1 and args[0].isdigit():
-        camera_id = int(args[0])
+    import argparse
+    parser = argparse.ArgumentParser(description="Emotion Recognition (摄像头实时识别)")
+    parser.add_argument("camera_id", nargs="?", default="0", help="摄像头 ID，默认 0")
+    parser.add_argument("--no-fullscreen", action="store_true", help="不进入全屏，使用窗口模式")
+    parser.add_argument("--fit", choices=["letterbox", "stretch"], default="letterbox",
+                        help="全屏适配方式：letterbox 保持比例留黑边，stretch 拉满")
+    a = parser.parse_args()
 
     try:
-        recognizer = EmotionRecognizer(camera_id)
+        recognizer = EmotionRecognizer(int(a.camera_id), fullscreen=not a.no_fullscreen)
+        recognizer.fit_mode = a.fit
         recognizer.run()
     except Exception as e:
         print(f"Error: {e}")

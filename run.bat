@@ -15,6 +15,22 @@ if not exist "venv\Scripts\python.exe" (
     echo.
 )
 
-:: Run
+:: 选择运行模式
+::   run                   -> 摄像头实时识别（默认全屏）
+::   run --no-fullscreen   -> 窗口模式
+::   build                -> 从图片文件夹采集真实人脸并打标签
+::   train                -> 训练 + 固定测试集评估
+if "%1"=="build" (
+    venv\Scripts\python.exe build_dataset.py %2 %3 %4 %5 %6
+    pause
+    exit /b
+)
+if "%1"=="train" (
+    venv\Scripts\python.exe train.py %2 %3 %4 %5 %6 %7 %8
+    pause
+    exit /b
+)
+
+:: 默认：摄像头实时识别
 venv\Scripts\python.exe emotion_recognition.py %*
 pause
