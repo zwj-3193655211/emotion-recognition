@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-表情识别训练脚本 v2 — FER2013 数据增强 + 类别平衡 + 升级模型 + 日志
+表情识别训练脚本 v3 — FER+ 清洗标签 + 标准 train/val/test 三段划分 + 诚实评估
+
+数据划分（data/ 下三份互斥）：
+  train/  —— FER2013 官方 Training（FER+ 重标注，多数票>=5/10）+ 自己采集样本
+  val/    —— FER2013 官方 PublicTest（FER+ 重标注），仅用于早停/调参/选模型
+  test/   —— FER2013 官方 PrivateTest（FER+ 重标注），训练结束后只评估一次
+
+注意：验证集和测试集完全分离，测试集绝不参与早停、调参或模型选择。
 """
 import argparse
 from pathlib import Path
@@ -10,7 +17,6 @@ import logging
 import json
 from datetime import datetime
 
-import cv2
 import numpy as np
 import tensorflow as tf
 import keras
@@ -42,85 +48,30 @@ def setup_logging(log_dir: Path):
     return logger, log_file
 
 
-def get_haar():
-    face_cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    haar = cv2.CascadeClassifier(face_cascade_path)
-    if haar.empty():
-        raise RuntimeError("HaarCascade 加载失败")
-    return haar
-
-
-def crop_largest_face(img_bgr, haar, min_size: int = 64):
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    faces = haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_size, min_size))
-    faces = [(int(x), int(y), int(w), int(h)) for (x, y, w, h) in faces]
-    if not faces:
-        return None
-    x, y, w, h = max(faces, key=lambda b: b[2] * b[3])
-    crop = img_bgr[max(0, y):y + h, max(0, x):x + w]
-    if crop.size == 0:
-        return None
-    return crop
-
-
-def preprocess_face(face_bgr, size: int = 48):
-    gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.equalizeHist(gray)
-    gray = cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA)
-    return gray
-
-
-def iter_images(root: Path):
-    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-    for p in root.rglob("*"):
-        if p.is_file() and p.suffix.lower() in exts:
-            yield p
-
-
-def prepare_test_set(test_src: Path, test_out: Path, size: int = 48, min_face: int = 64):
-    haar = get_haar()
-    test_out.mkdir(parents=True, exist_ok=True)
-    for cls in CLASSES:
-        (test_out / cls).mkdir(parents=True, exist_ok=True)
-
-    total = 0
-    ok = 0
-    no_face = 0
-    for cls in CLASSES:
-        src_dir = test_src / cls
-        if not src_dir.exists():
-            continue
-        dst_dir = test_out / cls
-        for p in iter_images(src_dir):
-            total += 1
-            img = cv2.imread(str(p))
-            if img is None:
-                continue
-            crop = crop_largest_face(img, haar, min_size=min_face)
-            if crop is None:
-                no_face += 1
-                continue
-            face = preprocess_face(crop, size=size)
-            out_path = dst_dir / (p.stem + ".png")
-            cv2.imwrite(str(out_path), face)
-            ok += 1
-    return total, ok, no_face
-
-
-def compute_class_weights(train_dir: Path):
-    """Compute balanced class weights based on sample counts."""
+def compute_class_weights(train_dir: Path, mode: str = "sqrt", max_weight: float = 10.0):
+    """
+    类别权重。
+    mode="balanced":  w = total / (n_classes * count)  —— 完全平衡，但对极少数类过激
+    mode="sqrt"    :  w = min(sqrt(balanced), max)      —— 温和加权，避免少数类被过度预测
+    """
     counts = {}
     for cls in CLASSES:
         cls_dir = train_dir / cls
         counts[cls] = len(list(cls_dir.glob("*.png"))) + len(list(cls_dir.glob("*.jpg"))) + len(list(cls_dir.glob("*.jpeg")))
-    
+
     total = sum(counts.values())
     n_classes = len(CLASSES)
-    weights = {i: total / (n_classes * counts[cls]) for i, cls in enumerate(CLASSES)}
+    weights = {}
+    for i, cls in enumerate(CLASSES):
+        base = (total / (n_classes * counts[cls])) if counts[cls] > 0 else max_weight
+        if mode == "sqrt":
+            weights[i] = min(base ** 0.5, max_weight)
+        else:
+            weights[i] = min(base, max_weight)
     return weights
 
 
-def make_datasets(train_dir: Path, test_dir: Path, size: int = 48, batch: int = 64):
+def make_datasets(train_dir: Path, val_dir: Path, test_dir: Path, size: int = 48, batch: int = 64):
     # Data augmentation for training
     augmentation = keras.Sequential([
         keras.layers.RandomFlip("horizontal"),
@@ -142,6 +93,16 @@ def make_datasets(train_dir: Path, test_dir: Path, size: int = 48, batch: int = 
         shuffle=True,
         seed=42,
     )
+    val_ds = keras.utils.image_dataset_from_directory(
+        str(val_dir),
+        labels="inferred",
+        label_mode="int",
+        color_mode="grayscale",
+        class_names=CLASSES,
+        image_size=(size, size),
+        batch_size=batch,
+        shuffle=False,
+    )
     test_ds = keras.utils.image_dataset_from_directory(
         str(test_dir),
         labels="inferred",
@@ -153,10 +114,11 @@ def make_datasets(train_dir: Path, test_dir: Path, size: int = 48, batch: int = 
         shuffle=False,
     )
 
-    # Apply rescale + augmentation to train, rescale only to test
+    # Apply rescale + augmentation to train, rescale only to val/test
     train_ds = train_ds.map(lambda x, y: (rescale(augmentation(x, training=True)), y)).prefetch(tf.data.AUTOTUNE)
+    val_ds = val_ds.map(lambda x, y: (rescale(x), y)).prefetch(tf.data.AUTOTUNE)
     test_ds = test_ds.map(lambda x, y: (rescale(x), y)).prefetch(tf.data.AUTOTUNE)
-    return train_ds, test_ds
+    return train_ds, val_ds, test_ds
 
 
 def build_model(size: int = 48, num_classes: int = 7):
@@ -281,56 +243,45 @@ def evaluate_model(model: keras.Model, test_ds, logger: logging.Logger):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-dir", default=str(Path("data") / "train"), help="训练集目录")
-    parser.add_argument("--test-src", default="test_dataset", help="固定测试集源目录（备选，仅在 data/test 为空时使用）")
-    parser.add_argument("--test-dir", default=str(Path("data") / "test"), help="测试集目录")
+    parser.add_argument("--val-dir", default=str(Path("data") / "val"), help="验证集目录（仅用于早停/调参）")
+    parser.add_argument("--test-dir", default=str(Path("data") / "test"), help="测试集目录（最后只评估一次）")
     parser.add_argument("--size", type=int, default=48, help="输入尺寸")
-    parser.add_argument("--min-face", type=int, default=64, help="最小人脸阈值")
     parser.add_argument("--batch", type=int, default=64, help="batch size")
-    parser.add_argument("--epochs", type=int, default=30, help="训练轮数")
+    parser.add_argument("--epochs", type=int, default=40, help="训练轮数")
     parser.add_argument("--lr", type=float, default=1e-3, help="学习率")
-    parser.add_argument("--model-out", default="", help="模型输出路径（默认 models/emotion_cnn_v2_时间戳.keras）")
-    parser.add_argument("--rebuild-test", action="store_true", help="强制重建测试集")
+    parser.add_argument("--class-weight-mode", choices=["sqrt", "balanced"], default="sqrt",
+                        help="类别权重策略：sqrt=温和（默认），balanced=完全平衡但可能过度预测少数类")
+    parser.add_argument("--model-out", default="", help="模型输出路径（默认 models/emotion_cnn_v3_时间戳.keras）")
     args = parser.parse_args()
 
     train_dir = Path(args.train_dir)
-    test_src = Path(args.test_src)
+    val_dir = Path(args.val_dir)
     test_dir = Path(args.test_dir)
 
     # Setup logging
     logger, log_file = setup_logging(Path("logs"))
     logger.info("=" * 60)
-    logger.info("Emotion Recognition Training v2")
+    logger.info("Emotion Recognition Training v3 (FER+ labels, train/val/test split)")
     logger.info(f"Train dir: {train_dir}")
-    logger.info(f"Test dir: {test_dir}")
+    logger.info(f"Val dir:   {val_dir}")
+    logger.info(f"Test dir:  {test_dir}")
 
-    # Validate train set
-    if not train_dir.exists():
-        raise SystemExit(f"训练集不存在: {train_dir}")
-    has_train_images = any(p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"} for p in train_dir.rglob("*"))
-    if not has_train_images:
-        raise SystemExit(f"训练集为空: {train_dir}")
-
-    # Validate/build test set
-    need_test = args.rebuild_test or (not test_dir.exists())
-    if not need_test and test_dir.exists():
-        any_png = any(p.suffix.lower() in {".png", ".jpg", ".jpeg"} for p in test_dir.rglob("*") if p.is_file())
-        need_test = not any_png
-
-    if need_test:
-        if test_src.exists():
-            total, ok, no_face = prepare_test_set(test_src, test_out=test_dir, size=args.size, min_face=args.min_face)
-            logger.info(f"Test set built from {test_src}: total={total}, ok={ok}, no_face={no_face}")
-        else:
-            raise SystemExit(f"测试集目录 {test_dir} 为空，且备选源 {test_src} 不存在。请将 FER2013 CSV 解析到 data/test/ 或用 --test-src 指定源目录")
+    # Validate train/val/test sets
+    for name, d in [("训练集", train_dir), ("验证集", val_dir), ("测试集", test_dir)]:
+        if not d.exists():
+            raise SystemExit(f"{name}不存在: {d}（可用 --{name} 指定）")
+        has_imgs = any(p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"} for p in d.rglob("*"))
+        if not has_imgs:
+            raise SystemExit(f"{name}为空: {d}")
 
     # Compute class weights
-    class_weights = compute_class_weights(train_dir)
+    class_weights = compute_class_weights(train_dir, mode=args.class_weight_mode)
     logger.info("Class weights:")
     for i, cls in enumerate(CLASSES):
         logger.info(f"  {cls}: {class_weights[i]:.4f}")
 
-    # Build datasets
-    train_ds, test_ds = make_datasets(train_dir=train_dir, test_dir=test_dir, size=args.size, batch=args.batch)
+    # Build datasets (train/val/test 三份互斥)
+    train_ds, val_ds, test_ds = make_datasets(train_dir=train_dir, val_dir=val_dir, test_dir=test_dir, size=args.size, batch=args.batch)
 
     # Build model
     model = build_model(size=args.size, num_classes=len(CLASSES))
@@ -343,15 +294,16 @@ def main():
     )
 
     callbacks = [
-        keras.callbacks.EarlyStopping(monitor="val_accuracy", patience=5, restore_best_weights=True, verbose=1),
+        keras.callbacks.EarlyStopping(monitor="val_accuracy", patience=6, restore_best_weights=True, verbose=1),
         keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, min_lr=1e-6, verbose=1),
     ]
 
     logger.info(f"Start training: epochs={args.epochs}, batch={args.batch}, lr={args.lr}")
     t0 = time.time()
+    # 早停/调参只看 val，test 不进入训练循环
     history = model.fit(
         train_ds,
-        validation_data=test_ds,
+        validation_data=val_ds,
         epochs=int(args.epochs),
         callbacks=callbacks,
         class_weight=class_weights,
@@ -359,17 +311,28 @@ def main():
     elapsed = time.time() - t0
     logger.info(f"Training done in {elapsed:.1f}s ({elapsed/60:.1f} min)")
 
-    # Log best epoch metrics
+    # Log best epoch metrics (基于验证集)
     best_epoch = int(np.argmax(history.history["val_accuracy"]) + 1)
     best_acc = float(np.max(history.history["val_accuracy"]))
     logger.info(f"Best epoch: {best_epoch}, val_accuracy: {best_acc:.4f}")
+
+    # Save training history (val curve 用于观察是否过拟合)
+    hist_path = Path("logs") / f"history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    hist_path.write_text(
+        json.dumps({"epoch": list(range(1, len(history.history["accuracy"]) + 1)),
+                    "train_accuracy": history.history["accuracy"],
+                    "val_accuracy": history.history["val_accuracy"],
+                    "train_loss": history.history["loss"],
+                    "val_loss": history.history["val_loss"]}, indent=2),
+        encoding="utf-8")
+    logger.info(f"History saved: {hist_path}")
 
     # Save model with timestamp
     if args.model_out:
         model_out = Path(args.model_out)
     else:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        model_out = Path("models") / f"emotion_cnn_v2_{ts}.keras"
+        model_out = Path("models") / f"emotion_cnn_v3_{ts}.keras"
     model_out.parent.mkdir(parents=True, exist_ok=True)
     model.save(str(model_out))
     logger.info(f"Model saved: {model_out}")
@@ -379,7 +342,7 @@ def main():
     model.save(str(default_model))
     logger.info(f"Default model updated: {default_model}")
 
-    # Evaluate
+    # 训练结束后才用测试集做一次诚实评估（不参与任何调参/选模型）
     acc, f1m = evaluate_model(model, test_ds, logger)
     logger.info(f"Log saved to: {log_file}")
 

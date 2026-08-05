@@ -49,3 +49,7 @@ Thumbs.db
 # Local config
 .claude/
 .workbuddy/
+
+# 数据存档（图片不入库，仅保留标签文件）
+raw/fer2013_original/
+raw/test_dataset_examples/
